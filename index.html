@@ -74,7 +74,7 @@ dl{margin:0;display:grid}dl div{display:grid;gap:2px;padding:14px 0;border-top:2
 <section id="org" hidden>
 <a id="wa" class="btn" target="_blank" rel="noopener">Mandar no WhatsApp</a>
 <button id="copy" class="alt">Copiar convite com o link</button>
-<p class="hint">O mesmo link serve para todos. Ele é comprido porque guarda o sorteio inteiro, trancado.</p>
+<p class="hint">O mesmo link serve para todos. As letras no fim guardam o sorteio, trancado.</p>
 <details><summary>Ver o texto do convite</summary><textarea id="msg" rows="7" readonly aria-label="Texto do convite"></textarea></details>
 <div class="part"><h2>Você também joga?</h2><button id="mine">Ver quem eu tirei</button></div>
 <div id="who" class="part"><h2>No sorteio</h2><p id="names"></p></div>
@@ -94,30 +94,45 @@ dl{margin:0;display:grid}dl div{display:grid;gap:2px;padding:14px 0;border-top:2
 <script>{
 const $=i=>document.getElementById(i);
 // O sorteio cifrado viaja depois do # do link: nenhum servidor recebe esses dados.
-const pack=o=>b64(enc.encode(JSON.stringify(o))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-const unpack=h=>{try{const o=JSON.parse(new TextDecoder().decode(un64(h.replace(/-/g,'+').replace(/_/g,'/'))));return o?.box&&o.salt&&o.ev?o:null}catch{return null}};
+// Formato curto, só com letras e números, para o WhatsApp reconhecer o link inteiro.
+const AZ='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const to62=u=>{let n=BigInt('0x'+[...u].map(x=>x.toString(16).padStart(2,'0')).join('')),o='';while(n){o=AZ[Number(n%62n)]+o;n/=62n}return o};
+const from62=t=>{let n=0n;for(const c of t){const i=AZ.indexOf(c);if(i<0)throw 0;n=n*62n+BigInt(i)}let h=n.toString(16);if(h.length%2)h='0'+h;return Uint8Array.from(h.match(/../g),x=>parseInt(x,16))};
+const EV=['title','day','val','note'];
+const pack=o=>{const cts=o.box.map(un64),e=EV.some(k=>o.ev[k])?enc.encode(EV.map(k=>o.ev[k]||'').join('\x1f')):[];return's'+to62([2,o.n,cts[0].length,...un64(o.salt),...cts.flatMap(c=>[...c]),...e])};
+const unpack=h=>{try{
+  if(h[0]==='s'){
+    const b=from62(h.slice(1)),n=b[1],L=b[2],end=12+n*L;if(b[0]!==2||n<3||b.length<end)return null;
+    const salt=b64(b.slice(3,12)),ev={};new TextDecoder().decode(b.slice(end)).split('\x1f').forEach((x,i)=>ev[EV[i]]=x);
+    return{v:2,id:salt,salt,ev,n,box:Array.from({length:n},(_,i)=>b64(b.slice(12+i*L,12+i*L+L)))};
+  }
+  const o=JSON.parse(new TextDecoder().decode(un64(h.replace(/-/g,'+').replace(/_/g,'/'))));return o?.box&&o.salt&&o.ev?o:null}catch{return null}};
 const store={get(k){try{return JSON.parse(localStorage.getItem('amigo:'+k))}catch{return null}},set(k,v){try{localStorage.setItem('amigo:'+k,JSON.stringify(v))}catch{}}};
 const norm=s=>s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/\s+/g,' ').trim();
 const enc=new TextEncoder(),b64=u=>btoa(String.fromCharCode(...new Uint8Array(u))),un64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-let S=location.hash.length>1?unpack(location.hash.slice(1)):null;
 const rnd=n=>crypto.getRandomValues(new Uint8Array(n));
 const key=async(name,salt)=>crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:150000},await crypto.subtle.importKey('raw',enc.encode(norm(name)),'PBKDF2',false,['deriveKey']),{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
 const below=n=>{const lim=Math.floor(2**32/n)*n,a=new Uint32Array(1);do crypto.getRandomValues(a);while(a[0]>=lim);return a[0]%n};
 const shuffle=a=>{a=[...a];for(let i=a.length-1;i>0;i--){const j=below(i+1);[a[i],a[j]]=[a[j],a[i]]}return a};
 // Uma roda só: cada um tira o seguinte. Ninguém tira a si mesmo e ninguém é tirado duas vezes.
-async function makeDraw(names,ev){
-  const ring=shuffle(names),salt=rnd(16),PAD=Math.max(...ring.flatMap(me=>ring.map(to=>enc.encode(JSON.stringify({me,to})).length)));
-  const box=await Promise.all(ring.map(async(me,i)=>{
-    const iv=rnd(12),raw=enc.encode(JSON.stringify({me,to:ring[(i+1)%ring.length]})),pad=new Uint8Array(PAD).fill(32);pad.set(raw);
-    return{iv:b64(iv),ct:b64(await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(me,salt),pad))}}));
-  return{id:b64(rnd(9)),salt:b64(salt),ev,n:names.length,box:shuffle(box)};
+const makeDraw=(names,ev)=>{const ring=shuffle(names);return seal(ring.map((me,i)=>[me,ring[(i+1)%ring.length]]),ev)};
+// Cada chave (nome + sal do sorteio) cifra uma única mensagem, por isso o IV pode ser fixo.
+const AES={name:'AES-GCM',iv:new Uint8Array(12),tagLength:96};
+async function seal(pairs,ev){
+  const salt=rnd(9),PAD=Math.max(8,...pairs.map(p=>enc.encode(p[1]).length));
+  const box=await Promise.all(pairs.map(async([me,to])=>{const pad=new Uint8Array(PAD).fill(32);pad.set(enc.encode(to));return b64(await crypto.subtle.encrypt(AES,await key(me,salt),pad))}));
+  return{v:2,id:b64(salt),salt:b64(salt),ev,n:pairs.length,box:shuffle(box)};
 }
+const nice=t=>t.trim().replace(/\s+/g,' ').toLowerCase().replace(/(^|[ -])(\p{L})/gu,(m,a,b)=>a+b.toUpperCase());
 async function unlock(name){
-  const k=await key(name,un64(S.salt));
-  for(const b of S.box)try{return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un64(b.iv)},k,un64(b.ct))))}catch{}
+  const k=await key(name,un64(S.salt)),dec=new TextDecoder();
+  for(const b of S.box)try{
+    if(S.v===2)return{me:nice(name),to:dec.decode(await crypto.subtle.decrypt(AES,k,un64(b))).trim()};
+    return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un64(b.iv)},k,un64(b.ct))));
+  }catch{}
   return null;
 }
-
+let S=location.hash.length>1?unpack(location.hash.slice(1)):null;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const fx=(mode,ch)=>{window.giftQueue={...window.giftQueue,mode,ch};window.gift3d?.go(mode,ch)};
 let names=[],busy=false,color=new Map(),nextC=0;
@@ -163,7 +178,18 @@ $('draw').onclick=async()=>{
   }catch(e){busy=false;fx('setup');chips();$('drawErr').textContent='Este navegador não conseguiu sortear. Tente no Chrome ou no Safari atualizado.'}
 };
 const day=d=>d?new Date(d+'T12:00').toLocaleDateString('pt-BR',{weekday:'long',day:'numeric',month:'long'}):'';
+// Link antigo e comprido: refaz só a embalagem, com os mesmos pares.
+async function shorten(){
+  const o=store.get('org');if(S.v===2||o?.id!==S.id||!o.names)return;
+  try{
+    const got=await Promise.all(o.names.map(unlock));if(got.length!==S.n||got.some(x=>!x))return;
+    const st=await seal(o.names.map((n,i)=>[n,got[i].to]),S.ev),seen=store.get('seen');
+    if(seen?.id===S.id)store.set('seen',{...seen,id:st.id});
+    store.set('org',{id:st.id,names:o.names});S=st;history.replaceState(null,'','#'+pack(st));if(!$('org').hidden)org();
+  }catch{}
+}
 function org(){
+  shorten();
   show('org','Sorteado!',`${S.n} pessoas, e ninguém sabe de nada. Nem você.`);
   const o=store.get('org');$('who').hidden=o?.id!==S.id;$('names').textContent=(o?.names||[]).join(', ');$('sure').hidden=true;$('redo').hidden=false;
   const m=[`${evName()}: o sorteio está feito!`,S.ev.day&&'Troca: '+day(S.ev.day),S.ev.val&&'Valor: '+S.ev.val,'Abra o link e digite o seu nome para descobrir quem você tirou:',location.href].filter(Boolean).join('\n');
@@ -189,7 +215,7 @@ $('enter').onsubmit=async e=>{
   busy=false;$('openBtn').disabled=false;$('openBtn').textContent=OPEN;
   if(!r){fx('closed');$('meErr').textContent=r===null?'Não achei esse nome. Tente só o primeiro nome, com sobrenome ou o apelido, ou pergunte a quem organizou.':'Este navegador não conseguiu abrir. Tente no Chrome ou no Safari atualizado.';return}
   const seen=store.get('seen');
-  if(seen?.id===S.id&&seen.me!==r.me&&asked!==norm(v)){fx('closed');asked=norm(v);$('meErr').textContent=`${seen.me} já abriu neste aparelho. Só continue se você for ${r.me}.`;$('openBtn').textContent=`Sou ${r.me}, abrir`;return}
+  if(seen?.id===S.id&&norm(seen.me)!==norm(r.me)&&asked!==norm(v)){fx('closed');asked=norm(v);$('meErr').textContent=`${seen.me} já abriu neste aparelho. Só continue se você for ${r.me}.`;$('openBtn').textContent=`Sou ${r.me}, abrir`;return}
   if(seen?.id!==S.id)store.set('seen',{id:S.id,me:r.me});
   $('me').value='';
   $('info').replaceChildren(...[['Data da troca',day(S.ev.day)],['Valor do presente',S.ev.val],['Recado',S.ev.note]].filter(x=>x[1]).map(([a,b])=>{const d=document.createElement('div'),t=document.createElement('dt'),c=document.createElement('dd');t.textContent=a;c.textContent=b;d.append(t,c);return d}));
